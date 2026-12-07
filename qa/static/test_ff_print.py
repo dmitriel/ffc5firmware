@@ -136,3 +136,87 @@ def test_a_file_without_objects_meshes_the_whole_bed():
     gcmd = _Gcmd()
     gcode.commands["FF_PRINT_DEFINE_OBJECTS"](gcmd)
     assert gcode.scripts == [] and "whole bed" in gcmd.info[0]
+
+
+class _SoakReactor:
+    """monotonic()/pause() over a fake clock; records every wake-up asked."""
+    def __init__(self, shutdown_after=None):
+        self.now = 100.
+        self.pauses = []
+        self.shutdown_after = shutdown_after
+
+    def monotonic(self):
+        return self.now
+
+    def pause(self, waketime):
+        self.pauses.append(waketime - self.now)
+        self.now = waketime
+        return waketime
+
+
+class _SoakGcmd(_Gcmd):
+    def __init__(self, seconds):
+        super().__init__()
+        self.seconds = seconds
+
+    def get_float(self, name, default=None, minval=None):
+        assert name == "SECONDS"
+        return float(self.seconds)
+
+    def error(self, msg):
+        return RuntimeError(msg)
+
+
+def _soak(seconds, shutdown_after=None):
+    from types import SimpleNamespace
+    gcode = _Gcode()
+    reactor = _SoakReactor()
+    waited = []
+    toolhead = SimpleNamespace(wait_moves=lambda: waited.append(reactor.now))
+    printer = SimpleNamespace(
+        get_reactor=lambda: reactor,
+        lookup_object=lambda name, default=None: {
+            "gcode": gcode, "toolhead": toolhead}.get(name, default),
+        register_event_handler=lambda *a: None,
+        is_shutdown=lambda: (shutdown_after is not None
+                             and len(reactor.pauses) >= shutdown_after))
+    config = SimpleNamespace(get_printer=lambda: printer,
+                             get=lambda o, d=None: d,
+                             getlist=lambda o, d=None: d)
+    _load_module().FFPrint(config)
+    gcmd = _SoakGcmd(seconds)
+    return gcode.commands["FF_SOAK"], gcmd, reactor, waited
+
+
+def test_soak_waits_the_full_time_in_short_reactor_pauses():
+    # The regression: G4 P1200000 froze the host for 7-45 s in one call,
+    # lost the MCUs' clock wraps and tripped verify_heater on extruder3.
+    cmd, gcmd, reactor, waited = _soak(1200)
+    cmd(gcmd)
+    assert waited == [100.]                     # queued moves finish first
+    assert sum(reactor.pauses) == pytest.approx(1200.)
+    # Every pause well under the 600 MHz mainboard's 7.16 s clock wrap.
+    assert max(reactor.pauses) <= 1.0
+    assert "1200 s" in gcmd.info[0]
+
+
+def test_soak_ends_on_shutdown():
+    cmd, gcmd, reactor, _ = _soak(1200, shutdown_after=3)
+    with pytest.raises(RuntimeError, match="shut down"):
+        cmd(gcmd)
+    assert len(reactor.pauses) == 3
+
+
+def test_zero_soak_does_nothing():
+    cmd, gcmd, reactor, waited = _soak(0)
+    cmd(gcmd)
+    assert reactor.pauses == [] and waited == [] and gcmd.info == []
+
+
+def test_start_print_soaks_with_ff_soak_not_a_long_dwell():
+    cfg = (ROOT / "pkgs" / "klipper-config" / "payload" / "config" /
+           "ff-print-macros.cfg").read_text(encoding="utf-8")
+    start = cfg[cfg.index("[gcode_macro START_PRINT]"):]
+    start = start[:start.index("\n[", 1)]
+    assert "FF_SOAK SECONDS={soak}" in start
+    assert "soak * 1000" not in start
