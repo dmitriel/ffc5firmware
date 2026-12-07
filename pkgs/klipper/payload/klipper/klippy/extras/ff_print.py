@@ -58,6 +58,11 @@ EXTRUDER_COUNT = 4
 # Bounded read: everything parsed sits within ~8 KB of the start on real
 # files, so this is a wide margin rather than a guess.
 HEAD_BYTES = 256 * 1024
+
+# FF_SOAK wakes this often. Short enough that the reactor never misses a
+# clock-sync round (the 600 MHz mainboard's 32-bit clock wraps every 7.16 s)
+# and that a shutdown ends the wait promptly; long enough to cost nothing.
+SOAK_POLL = 1.0
 MAX_OBJECT_DEFINES = 500
 TAIL_BYTES = 256 * 1024
 
@@ -310,6 +315,32 @@ class FFPrint:
             'FF_PRINT_DEFINE_OBJECTS', self.cmd_FF_PRINT_DEFINE_OBJECTS,
             desc="Define the current file's objects ahead of the file, for"
                  " an adaptive mesh")
+        self.gcode.register_command(
+            'FF_SOAK', self.cmd_FF_SOAK,
+            desc="Wait SECONDS (heat soak) without blocking the host")
+
+    def cmd_FF_SOAK(self, gcmd):
+        """A long wait that keeps the reactor running.
+
+        NOT `G4`: the pinned toolhead's dwell() advances print time with one
+        _advance_move_time() call, which flushes every step generator in
+        0.5 s batches without yielding -- 2400 batches for a 1200 s soak, tens
+        of seconds of a frozen host on this MIPS CPU. The MCUs' 32-bit clocks
+        wrap unseen meanwhile (clock sync is lost until FIRMWARE_RESTART) and
+        verify_heater reads the stale temperature as 0 and shuts the printer
+        down. Here the queued moves finish, then the wait is reactor pauses."""
+        seconds = gcmd.get_float('SECONDS', 0., minval=0.)
+        if seconds <= 0.:
+            return
+        self.printer.lookup_object('toolhead').wait_moves()
+        gcmd.respond_info("Heat soak: %.0f s" % (seconds,))
+        reactor = self.reactor
+        now = reactor.monotonic()
+        deadline = now + seconds
+        while now < deadline:
+            if self.printer.is_shutdown():
+                raise gcmd.error("ff_print: printer shut down during the soak")
+            now = reactor.pause(min(deadline, now + SOAK_POLL))
 
     def cmd_FF_PRINT_DEFINE_OBJECTS(self, gcmd):
         """Replay the file's EXCLUDE_OBJECT_DEFINE lines, unless Klipper

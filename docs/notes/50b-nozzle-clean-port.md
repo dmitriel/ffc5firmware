@@ -20,7 +20,7 @@ START_PRINT BED=60 TOOL=2 NOZZLE=240 LAYER=0.2 LEVEL=0 TOOLS=0:220,2:240 [CLEAN=
 4. `M140 S<bed>` (non-blocking, as the app's heatManager).
 5. `_FF_NOZZLE_CLEAN TOOLS=.. TEMPS=.. TEMP=<NOZZLE>` then `M106 P1 S0` — the clean runs
    while the bed heats, exactly where the app runs it.
-6. `M190`, optional `G4` soak, `G28 Z`, mesh, `M104 S<NOZZLE> T<TOOL>`, `T<TOOL>`,
+6. `M190`, optional `FF_SOAK` soak (not `G4`: a long dwell freezes the host), `G28 Z`, mesh, `M104 S<NOZZLE> T<TOOL>`, `T<TOOL>`,
    `TOOLCHANGE_SET_PRINT_OFFSET` — as before, plus the app's heat-before-grab of the first tool.
 
 `TOOLS` is the paired form `<tool>:<temp>`; a bare `0,2` is accepted and falls back to
