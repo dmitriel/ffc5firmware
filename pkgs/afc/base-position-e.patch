@@ -1,0 +1,20 @@
+diff --git a/extras/AFC_Toolchanger.py b/extras/AFC_Toolchanger.py
+index 39672b1..76af1e5 100644
+--- a/extras/AFC_Toolchanger.py
++++ b/extras/AFC_Toolchanger.py
+@@ -252,7 +252,14 @@ class AfcToolchanger(afcUnit):
+             self.afc.afc_stats.average_tool_swap_time.average_time(self.afc.afcDeltaTime.delta_time)
+         lane.extruder_obj.status = self.afc.current_state = State.IDLE
+         # Update the base position and homing position after the tool swap.
+-        self.afc.base_position   = list(self.afc.gcode_move.base_position)
++        # X/Y/Z only: activating the new extruder has just set gcode_move's
++        # base E to that extruder's own position, and restore_pos already
++        # carries E across the swap by adding the difference to the base E
++        # saved before it. Copying the new base E too counted that
++        # difference twice, so after a change between extruders the G-code E
++        # was off by their distance apart and the next absolute-E (M82) move
++        # retracted or extruded that much.
++        self.afc.base_position[:3] = self.afc.gcode_move.base_position[:3]
+         self.afc.homing_position = list(self.afc.gcode_move.homing_position)
+         # Update the last_gcode_position to reflect the new base position after the tool swap.
+         for i in range(0, 3):
