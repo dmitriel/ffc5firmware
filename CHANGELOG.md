@@ -186,6 +186,18 @@ both printer models or through every real-world workflow.
 
 ### Fixed
 
+- A head no longer extrudes backwards after another head's last move was a
+  retract. The carriage has one extruder motor, but printer.cfg gives all
+  four `[extruderN]` sections its pins, so Klipper built four MCU steppers
+  on one direction pin. Each one toggles that pin only when its own
+  direction changes, so after a `PURGE` or a load (both end in a retract) on
+  T0, a print on T2 ran its motor in reverse: extrusion retracted the
+  filament and the print paused on a clog. The shared-stepper adapter
+  `ff_extruder.py` is back and now enabled (`[ff_extruder]` in
+  `ff-toolchange.cfg`). `[extruder]` owns the only stepper, every
+  activation (including AFC's) moves it to the active extruder's motion
+  queue, and pressure advance is still set and reported per extruder
+  (`SET_PRESSURE_ADVANCE EXTRUDER=extruderN`).
 - The nozzle clean before each tool's offset calibration no longer stops
   about 2 mm above the wipe pad. The wipe height is a fixed G-code Z, set
   with the build plate on; calibration runs with the plate off, which moves
