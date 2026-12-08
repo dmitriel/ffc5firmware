@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# AFC-Klipper-Add-On -- the extras out of the pinned tarball, unmodified.
+# AFC-Klipper-Add-On -- the extras out of the pinned tarball, with one fix
+# (base-position-e.patch, below).
 # Nothing is compiled.
 #
 # UPSTREAM'S install-afc.sh IS NOT USED: it clones into a home directory,
@@ -27,6 +28,17 @@ for _f in AFC.py AFC_Toolchanger.py AFC_extruder.py AFC_utils.py; do
     [ -f "$_src/extras/$_f" ] || pkg_die \
         "afc: no extras/$_f in $(basename "$AFC_TGZ")"
 done
+
+# THE ONE PATCH. AfcToolchanger.tool_swap() refreshed the saved G-code base
+# after the swap including E, which activating the new extruder had just set
+# to that extruder's own position; restore_pos then added the E difference
+# across the swap on top, counting it twice. After a change between
+# extruders the G-code E was off by their distance apart (260466 against
+# 130278 in one log), so the next absolute-E (M82) move retracted or
+# extruded that much. -p1 and --forward for the reason apk-tools gives: an
+# already-applied patch means the tree was not scratch.
+patch -p1 --forward --directory="$_src" < "$PKG_DIR/base-position-e.patch" \
+    || pkg_die "base-position-e.patch does not apply to AFC $AFC_VERSION -- rebase it against the new pin"
 
 # Inside anvil-klipper's klippy tree, because klippy resolves an extra as
 # dirname(klippy.py)/extras/<name>.py and looks nowhere else. Two packages,
