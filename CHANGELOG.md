@@ -186,6 +186,17 @@ both printer models or through every real-world workflow.
 
 ### Fixed
 
+- Starting a large single-tool print no longer shuts the printer down with
+  `MCU 'mcu' shutdown: Timer too close`. Orca writes the prime-tower
+  settings into every file's footer, even when the moves print no tower.
+  For such a file, the print-start metadata read searched the whole file
+  for a tower, twice, without letting Klipper run anything else. On the
+  printer that took 7.5 s, longer than the 600 MHz mainboard's clock takes
+  to wrap (7.16 s), so Klipper lost track of the board's clock and the
+  print's first command arrived too late. The search now reads only the
+  first layer (8 MiB at most), in one pass, and lets Klipper keep running
+  while it reads. It is skipped when the file says the prime tower is off.
+
 - A head no longer extrudes backwards after another head's last move was a
   retract. The carriage has one extruder motor, but printer.cfg gives all
   four `[extruderN]` sections its pins, so Klipper built four MCU steppers
