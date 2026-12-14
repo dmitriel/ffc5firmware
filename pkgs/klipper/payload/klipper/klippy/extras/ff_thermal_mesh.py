@@ -927,7 +927,10 @@ class FFThermalMesh:
 
     # -- data file -------------------------------------------------------
     def _load(self):
-        self._wait_saved()
+        # Yielding: every caller is a G-code command, and a save in flight
+        # (right after ANALYZE or a sweep) can take long enough that a
+        # blocking join() would starve the reactor into "Timer too close".
+        self._wait_saved(yield_reactor=True)
         try:
             with open(self.data_file) as f:
                 data = json.load(f)
@@ -990,7 +993,8 @@ class FFThermalMesh:
 
     def _wait_saved(self, yield_reactor=False):
         """Until every save so far is on disk. yield_reactor: wait in short
-        reactor pauses (from the sweep), not by blocking the thread."""
+        reactor pauses, not by blocking the thread -- what every caller in
+        klippy wants; the join() is for code without a running reactor."""
         while True:
             with self._save_lock:
                 thread = self._save_thread
@@ -1452,7 +1456,8 @@ class FFThermalMesh:
                  'max_sigma': max_sigma}
         data = self._load() if resume else None
         if data is None:
-            self._wait_saved()        # nothing may land after the move
+            # nothing may land after the move
+            self._wait_saved(yield_reactor=True)
             if not resume and os.path.exists(self.data_file):
                 os.replace(self.data_file, self.data_file + '.bak')
                 gcmd.respond_info("thermal mesh: previous map kept as %s.bak"

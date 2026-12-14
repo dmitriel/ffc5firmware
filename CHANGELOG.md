@@ -186,6 +186,22 @@ both printer models or through every real-world workflow.
 
 ### Fixed
 
+- A long `G4` no longer freezes the printer's host. Klipper's dwell
+  computes the whole delay at once without letting anything else run, so
+  `G4 P60000` from a file, a macro or the console stopped Klipper for
+  seconds -- long enough for `Timer too close` mid-print, or a lost MCU
+  clock when idle. `G4` longer than 1 s (`long_dwell` in `[ff_print]`) now
+  waits for the queued moves to finish, then waits in short steps, as the
+  bed heat soak already did. Shorter dwells are unchanged.
+- Tilt correction's file scan no longer slows Klipper while the printer
+  moves. `START_PRINT` starts it before homing, and as a Python thread it
+  held Python's interpreter lock almost all the time: every call Klipper
+  made into its C helper waited for it, which measured about 900 times
+  slower while a scan ran. The scan now runs in a separate process.
+- Thermal mesh commands no longer block Klipper while the map file is
+  still being saved. `THERMAL_MESH_APPLY` or `THERMAL_MESH_STATUS` right
+  after `THERMAL_MESH_ANALYZE` or a sweep waited for the save in a way that
+  stopped everything else, long enough for `Timer too close`.
 - Starting a large single-tool print no longer shuts the printer down with
   `MCU 'mcu' shutdown: Timer too close`. Orca writes the prime-tower
   settings into every file's footer, even when the moves print no tower.

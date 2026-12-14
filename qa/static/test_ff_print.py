@@ -104,7 +104,8 @@ def _ff_print(objects_known):
         register_event_handler=lambda *a: None)
     config = SimpleNamespace(get_printer=lambda: printer,
                              get=lambda o, d=None: d,
-                             getlist=lambda o, d=None: d)
+                             getlist=lambda o, d=None: d,
+                             getfloat=lambda o, d=None, **k: d)
     obj = _load_module().FFPrint(config)
     return obj, gcode
 
@@ -182,7 +183,8 @@ def _soak(seconds, shutdown_after=None):
                              and len(reactor.pauses) >= shutdown_after))
     config = SimpleNamespace(get_printer=lambda: printer,
                              get=lambda o, d=None: d,
-                             getlist=lambda o, d=None: d)
+                             getlist=lambda o, d=None: d,
+                             getfloat=lambda o, d=None, **k: d)
     _load_module().FFPrint(config)
     gcmd = _SoakGcmd(seconds)
     return gcode.commands["FF_SOAK"], gcmd, reactor, waited
@@ -340,3 +342,94 @@ def test_print_start_reads_the_file_with_the_reactor_running():
     assert pauses == [0.]
     src = MODULE.read_text(encoding="utf-8")
     assert "_parse_metadata(path, self._yield)" in src
+
+
+# --- G4: long dwells keep the reactor running --------------------------------
+
+class _RegisteringGcode(_Gcode):
+    """register_command returns the handler it replaces, like klippy's."""
+    def register_command(self, name, func, desc=None):
+        previous = self.commands.get(name)
+        if func is None:
+            self.commands.pop(name, None)
+        else:
+            self.commands[name] = func
+        return previous
+
+
+class _DwellGcmd(_SoakGcmd):
+    def __init__(self, ms):
+        super().__init__(0)
+        self.ms = ms
+
+    def get_float(self, name, default=None, minval=None):
+        assert name == "P"
+        return float(self.ms)
+
+
+def _g4(long_dwell=None, shutdown_after=None):
+    from types import SimpleNamespace
+    gcode = _RegisteringGcode()
+    base = []
+    for name in ("G4", "SDCARD_PRINT_FILE", "M23"):
+        gcode.commands[name] = (lambda n: lambda g: base.append((n, g)))(name)
+    reactor = _SoakReactor()
+    reactor.register_timer = lambda cb: None
+    waited = []
+    toolhead = SimpleNamespace(wait_moves=lambda: waited.append(reactor.now))
+    handlers = {}
+    printer = SimpleNamespace(
+        get_reactor=lambda: reactor,
+        lookup_object=lambda name, default=None: {
+            "gcode": gcode, "toolhead": toolhead}.get(name, default),
+        register_event_handler=lambda e, cb: handlers.__setitem__(e, cb),
+        is_shutdown=lambda: (shutdown_after is not None
+                             and len(reactor.pauses) >= shutdown_after),
+        config_error=RuntimeError)
+    config = SimpleNamespace(
+        get_printer=lambda: printer, get=lambda o, d=None: d,
+        getlist=lambda o, d=None: d,
+        getfloat=lambda o, d=None, **k: (
+            long_dwell if o == "long_dwell" and long_dwell is not None
+            else d))
+    _load_module().FFPrint(config)
+    handlers["klippy:connect"]()
+    return gcode.commands["G4"], base, reactor, waited
+
+
+def test_a_short_dwell_is_the_toolheads_own():
+    # Orca's G4 S0 (P absent: 0) and the clean macro's 1 s rest keep the
+    # toolhead's exact, queued timing.
+    for ms in (0, 500, 1000):
+        g4, base, reactor, waited = _g4()
+        gcmd = _DwellGcmd(ms)
+        g4(gcmd)
+        assert base == [("G4", gcmd)]
+        assert reactor.pauses == [] and waited == []
+
+
+def test_a_long_dwell_waits_in_short_reactor_pauses():
+    # The regression: the toolhead's dwell() flushes a long delay in 0.5 s
+    # batches without yielding, freezing the host past the 600 MHz
+    # mainboard's 7.16 s clock wrap.
+    g4, base, reactor, waited = _g4()
+    g4(_DwellGcmd(600000))
+    assert base == []
+    assert waited == [100.]                     # queued moves finish first
+    assert sum(reactor.pauses) == pytest.approx(600.)
+    assert max(reactor.pauses) <= 1.0
+
+
+def test_the_long_dwell_threshold_is_configurable():
+    g4, base, reactor, _ = _g4(long_dwell=5.)
+    g4(_DwellGcmd(3000))
+    assert len(base) == 1 and reactor.pauses == []
+    g4(_DwellGcmd(6000))
+    assert len(base) == 1 and sum(reactor.pauses) == pytest.approx(6.)
+
+
+def test_a_long_dwell_ends_on_shutdown():
+    g4, _, reactor, _ = _g4(shutdown_after=3)
+    with pytest.raises(RuntimeError, match="shut down"):
+        g4(_DwellGcmd(600000))
+    assert len(reactor.pauses) == 3

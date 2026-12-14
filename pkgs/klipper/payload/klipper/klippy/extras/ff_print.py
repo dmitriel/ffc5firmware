@@ -63,6 +63,12 @@ HEAD_BYTES = 256 * 1024
 # clock-sync round (the 600 MHz mainboard's 32-bit clock wraps every 7.16 s)
 # and that a shutdown ends the wait promptly; long enough to cost nothing.
 SOAK_POLL = 1.0
+
+# G4 dwells longer than this (seconds) wait like FF_SOAK instead of going to
+# the toolhead's dwell(), which flushes the whole delay in 0.5 s batches
+# without yielding (see cmd_FF_SOAK). Shorter ones -- Orca's G4 S0, the
+# clean macro's 1 s rest -- keep the toolhead's exact timing.
+LONG_DWELL = 1.0
 MAX_OBJECT_DEFINES = 500
 TAIL_BYTES = 256 * 1024
 
@@ -354,6 +360,9 @@ class FFPrint:
         self.active = False
         self.end_state = 'complete'
         self.end_timer = None
+        self.long_dwell = config.getfloat('long_dwell', LONG_DWELL,
+                                          minval=0.)
+        self.base_g4 = None
         self.printer.register_event_handler('klippy:connect',
                                             self._handle_connect)
         self.printer.register_event_handler('idle_timeout:ready',
@@ -381,12 +390,32 @@ class FFPrint:
             return
         self.printer.lookup_object('toolhead').wait_moves()
         gcmd.respond_info("Heat soak: %.0f s" % (seconds,))
+        self._wait(gcmd, seconds)
+
+    def cmd_G4(self, gcmd):
+        """G4 P<ms>, with long dwells kept off the toolhead's dwell().
+
+        P only, as Klipper's own G4 reads it. Up to long_dwell the base G4
+        runs. A longer one waits for the queued moves, then waits the delay
+        in short reactor pauses: G4 P60000 from a file, a macro or the
+        console otherwise freezes the host for the whole flush (see
+        cmd_FF_SOAK). The dwell then starts once the moves have finished
+        rather than after them in the queue -- the same pause, measured
+        from the moment the head stops."""
+        seconds = gcmd.get_float('P', 0., minval=0.) / 1000.
+        if seconds <= self.long_dwell:
+            self.base_g4(gcmd)
+            return
+        self.printer.lookup_object('toolhead').wait_moves()
+        self._wait(gcmd, seconds)
+
+    def _wait(self, gcmd, seconds):
         reactor = self.reactor
         now = reactor.monotonic()
         deadline = now + seconds
         while now < deadline:
             if self.printer.is_shutdown():
-                raise gcmd.error("ff_print: printer shut down during the soak")
+                raise gcmd.error("ff_print: printer shut down during the wait")
             now = reactor.pause(min(deadline, now + SOAK_POLL))
 
     def cmd_FF_PRINT_DEFINE_OBJECTS(self, gcmd):
@@ -427,6 +456,13 @@ class FFPrint:
                 desc="%s (ff_print: runs %s first)"
                      % (cmd, self.before_macro))
         self.end_timer = self.reactor.register_timer(self._run_end_macro)
+        self.base_g4 = self.gcode.register_command('G4', None)
+        if self.base_g4 is None:
+            raise self.printer.config_error(
+                "ff_print: G4 is not registered")
+        self.gcode.register_command(
+            'G4', self.cmd_G4,
+            desc="Dwell (ff_print: long dwells keep the reactor running)")
 
     def _make_handler(self, cmd):
         def handler(gcmd):

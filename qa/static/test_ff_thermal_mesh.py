@@ -1105,6 +1105,40 @@ def test_saving_the_map_never_holds_up_the_reactor(tm, tmp_path,
     assert obj._save_thread is None
 
 
+def test_reading_the_map_waits_for_a_save_with_the_reactor_running(
+        tm, tmp_path, monkeypatch):
+    # APPLY or STATUS right after ANALYZE or a sweep finds a save still
+    # being written. A blocking join() there held the reactor for the whole
+    # encode. The save below cannot finish until the reactor has run once,
+    # so a join() would never return (the gate's timeout fails it instead).
+    import threading
+    printer = SweepPrinter()
+    obj = tm.FFThermalMesh(Config(printer,
+                                  data_file=str(tmp_path / "map.json")))
+    gate, started = threading.Event(), threading.Event()
+    real_dump = tm.json.dump
+
+    def slow_dump(data, f, **kw):
+        started.set()
+        assert gate.wait(5), "the reader blocked instead of yielding"
+        real_dump(data, f, **kw)
+    monkeypatch.setattr(tm.json, "dump", slow_dump)
+    real_pause = printer.clock.pause
+    pauses = []
+
+    def pause(waketime):
+        pauses.append(waketime)
+        gate.set()                           # the reactor ran: let it land
+        real_pause(waketime)
+    monkeypatch.setattr(printer.clock, "pause", pause)
+    obj._save({"version": tm.DATA_VERSION, "mesh_params": None,
+               "entries": [{"bed": 60.}]})
+    assert started.wait(5)
+    loaded = obj._load()
+    assert pauses, "waited without giving the reactor a turn"
+    assert loaded["entries"] == [{"bed": 60.}]
+
+
 class BedHeldByChamber(Heater):
     """A bed with no cooling: it cannot read below the chamber's air."""
 

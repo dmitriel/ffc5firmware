@@ -246,6 +246,86 @@ def test_a_file_scans_from_disk(tc, tmp_path):
     assert s.footprint() == scan(tc, FILE).footprint()
 
 
+# -- the scan process ----------------------------------------------------------
+#
+# The scan runs in a forked child, not a thread: a pure-Python thread holds
+# the GIL and every C-helper call klippy's reactor makes waits for it again
+# (measured: 5000 cffi calls, 4 ms alone, 3.6 s beside a scan thread).
+
+
+def _wait(job, timeout=10.):
+    import time
+    deadline = time.monotonic() + timeout
+    while not job.done():
+        assert time.monotonic() < deadline, "scan process did not finish"
+        time.sleep(.01)
+
+
+def test_the_scan_runs_in_another_process_and_finds_the_same(tc, tmp_path):
+    import os
+    path = tmp_path / "part.gcode"
+    path.write_text(FILE)
+    job = tc._ScanJob("key", str(path), tc.GcodeScan())
+    job.start()
+    assert job.pid not in (None, os.getpid())
+    _wait(job)
+    assert job.error is None
+    expected = tc.scan_file(str(path), tc.GcodeScan())   # in-process
+    assert vars(job.scan) == vars(expected)
+    assert job.scan.footprint() == expected.footprint()
+    assert job.scan.lines == expected.lines
+    assert job.scan.boxes() == expected.boxes()
+    # Reaped: no zombie left behind.
+    with pytest.raises(ChildProcessError):
+        os.waitpid(job.pid, os.WNOHANG)
+
+
+def test_a_result_larger_than_the_pipe_buffer_arrives_whole(tc, tmp_path):
+    # Thousands of first-layer cells: the pickled result is far over the
+    # 64 KiB pipe buffer, so the child blocks in write() until done()
+    # drains it -- the parent must not wait for the exit first.
+    lines = ["M83", "T0", "G1 X0 Y0 Z0.2"]
+    for y in range(0, 250, 2):
+        lines.append("G1 X5 Y%d" % y)
+        lines.append("G1 X300 Y%d E5" % y)
+    text = "\n".join(lines)
+    path = tmp_path / "big.gcode"
+    path.write_text(text)
+    job = tc._ScanJob("key", str(path), tc.GcodeScan(cell_size=1.))
+    job.start()
+    _wait(job)
+    assert job.error is None
+    assert job.scan.footprint() == scan(tc, text, cell_size=1.).footprint()
+    assert len(job.scan.footprint()) > 10000
+
+
+def test_a_failed_scan_reports_why(tc, tmp_path):
+    job = tc._ScanJob("key", str(tmp_path / "missing.gcode"), tc.GcodeScan())
+    job.start()
+    _wait(job)
+    assert "No such file" in job.error
+
+
+def test_a_cancelled_scan_kills_and_reaps_the_child(tc, tmp_path):
+    import os
+    path = tmp_path / "part.gcode"
+    path.write_text(FILE)
+    job = tc._ScanJob("key", str(path), tc.GcodeScan())
+    job.start()
+    job.cancel()
+    assert job.done() and job.error == "scan cancelled"
+    with pytest.raises(ChildProcessError):
+        os.waitpid(job.pid, os.WNOHANG)
+    job.cancel()                                 # twice is harmless
+
+
+def test_a_restart_cancels_a_running_scan(tc, tmp_path):
+    obj, printer = make(tc, tmp_path, lambda x, y: 0.)
+    job = obj.start_scan(printer.objects["ff_print"].filename)
+    printer.handlers["klippy:disconnect"]()
+    assert job.done() and job.error == "scan cancelled"
+
+
 # -- the envelope -------------------------------------------------------------
 
 def fit_of(gx, gy, x0=128., y0=128., z0=0.):
@@ -553,6 +633,10 @@ class Printer:
 
     def get_reactor(self):
         return SimpleNamespace(monotonic=lambda: 0., pause=lambda t: None)
+
+    def register_event_handler(self, event, callback):
+        self.handlers = getattr(self, 'handlers', {})
+        self.handlers[event] = callback
 
     def lookup_object(self, name, default=None):
         return self.objects.get(name, default)

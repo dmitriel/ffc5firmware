@@ -19,8 +19,8 @@ WHAT IT DOES, per print:
 1. SCAN. Read the G-code file: the first-layer extrusion footprint (cells of
    cell_size mm that an extruding move at the lowest extrusion height
    crosses) and, per tool and per slab_height of Z, the X/Y/Z extent of every
-   move. Runs in a thread so the bed keeps heating and the reactor keeps
-   running; START_PRINT kicks it off before homing.
+   move. Runs in a forked child process (_ScanJob) so the reactor keeps
+   running at full speed; START_PRINT kicks it off before homing.
 
 2. FIT. Sample the active mesh at the centre of every footprint cell, in
    toolhead coordinates, and fit z = z0 + gx (x - x0) + gy (y - y0) by least
@@ -90,8 +90,11 @@ qa/static/test_ff_tilt_correction.py tests them directly.
 import logging
 import math
 import os
+import pickle
 import re
-import threading
+import signal
+import traceback
+import warnings
 
 EPSILON = 1e-9
 # Scale is searched downward in these steps; 1 % of the fitted slope.
@@ -653,32 +656,126 @@ class TiltStage:
         return self.owner.to_frame(self.toolhead.get_position())
 
 
+def _scan_child(read_fd, write_fd, path, scan):
+    """The forked child: scan, send (state, error) back pickled, exit.
+
+    The scan's plain attribute dict, not the object: unpickling an object
+    looks its class up by module name, which ties the result to how the
+    module was imported.
+
+    Never returns: os._exit skips the parent's atexit handlers and buffered
+    files, which belong to klippy."""
+    status = 1
+    try:
+        os.close(read_fd)
+        try:
+            os.nice(10)
+        except Exception:
+            pass
+        try:
+            scan_file(path, scan)
+            payload = (vars(scan), None)
+        except Exception:
+            payload = (None, traceback.format_exc())
+        view = memoryview(pickle.dumps(payload, pickle.HIGHEST_PROTOCOL))
+        while view:
+            view = view[os.write(write_fd, view):]
+        status = 0
+    finally:
+        os._exit(status)
+
+
 class _ScanJob:
+    """The scan, run in a forked child process.
+
+    NOT a thread. A pure-Python scan in a thread holds the GIL almost all
+    the time, and klippy's reactor gives the GIL up on every call into the
+    C helper (cffi releases it), then waits up to the 5 ms switch interval
+    to get it back. Measured: 5000 cffi calls went from 4 ms to 3.6 s with
+    a scan thread running. START_PRINT starts the scan before homing, so
+    that stretch covers real motion, where a late step flush ends in
+    "Timer too close". A child process has its own interpreter and GIL; the
+    reactor only drains a pipe, without blocking, when it polls done().
+    (Upstream Klipper's shaper calibration forks for the same reason.)"""
+
     def __init__(self, key, path, scan):
         self.key = key
         self.path = path
         self.scan = scan
         self.error = None
-        self.stop = threading.Event()
-        self.thread = threading.Thread(target=self._run,
-                                       name='ff_tilt_scan', daemon=True)
+        self.pid = None
+        self._fd = None
+        self._chunks = []
+        self._finished = False
 
-    def _run(self):
-        try:
-            # A lower priority for this thread only (Linux threads are
-            # tasks): the reactor and the move queue come first.
+    def start(self):
+        read_fd, write_fd = os.pipe()
+        with warnings.catch_warnings():
+            # Python 3.12+ warns about forking a threaded process. The child
+            # takes no lock the other threads could hold: it scans, writes
+            # to its pipe and _exit()s.
+            warnings.simplefilter('ignore', DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:
+            _scan_child(read_fd, write_fd, self.path, self.scan)
+        os.close(write_fd)
+        os.set_blocking(read_fd, False)
+        self.pid, self._fd = pid, read_fd
+
+    def _drain(self):
+        while True:
             try:
-                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
-            except Exception:
-                pass
-            scan_file(self.path, self.scan, self.stop)
+                data = os.read(self._fd, 1 << 16)
+            except BlockingIOError:
+                return False
+            if not data:
+                return True
+            self._chunks.append(data)
+
+    def done(self):
+        if self._finished:
+            return True
+        # Drain first: a result larger than the pipe buffer holds the
+        # child in write() until it is read.
+        self._drain()
+        pid, status = os.waitpid(self.pid, os.WNOHANG)
+        if pid == 0:
+            return False
+        self._drain()
+        os.close(self._fd)
+        self._finished = True
+        try:
+            if status != 0:
+                raise ValueError("scan process exited with status %d"
+                                 % (status,))
+            state, error = pickle.loads(b''.join(self._chunks))
         except Exception as e:
             logging.exception("ff_tilt_correction: scan of %s failed",
                               self.path)
             self.error = str(e)
+            return True
+        finally:
+            self._chunks = []
+        if error is not None:
+            logging.error("ff_tilt_correction: scan of %s failed:\n%s",
+                          self.path, error)
+            self.error = error.strip().splitlines()[-1]
+        else:
+            vars(self.scan).update(state)
+        return True
 
-    def done(self):
-        return not self.thread.is_alive()
+    def cancel(self):
+        if self._finished or self.pid is None:
+            return
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        os.waitpid(self.pid, 0)
+        os.close(self._fd)
+        self._finished = True
+        self._chunks = []
+        self.error = "scan cancelled"
 
 
 class FFTiltCorrection:
@@ -699,6 +796,9 @@ class FFTiltCorrection:
         self.active = False
         self.job = None
         self.last = {}
+        # A restart drops this object: take its scan process with it.
+        self.printer.register_event_handler('klippy:disconnect',
+                                            self._handle_disconnect)
         for name, func, desc in (
                 ('TILT_CORRECTION_SCAN', self.cmd_TILT_CORRECTION_SCAN,
                  'Read a G-code file for tilt correction (in the background)'),
@@ -709,6 +809,10 @@ class FFTiltCorrection:
                 ('TILT_CORRECTION_STATUS', self.cmd_TILT_CORRECTION_STATUS,
                  'Show the tilt correction state')):
             self.gcode.register_command(name, func, desc=desc)
+
+    def _handle_disconnect(self):
+        if self.job is not None:
+            self.job.cancel()
 
     @staticmethod
     def _envelope(config):
@@ -906,10 +1010,10 @@ class FFTiltCorrection:
                 self.job.error is None:
             return self.job
         if self.job is not None:
-            self.job.stop.set()
+            self.job.cancel()
         self.job = _ScanJob(key, path, GcodeScan(
             self.cell_size, self.slab_height, self.footprint_tolerance))
-        self.job.thread.start()
+        self.job.start()
         return self.job
 
     def wait_scan(self, job):
@@ -917,7 +1021,7 @@ class FFTiltCorrection:
         while not job.done():
             now = self.reactor.monotonic()
             if now > deadline:
-                job.stop.set()
+                job.cancel()
                 raise self.gcode.error(
                     "tilt correction: the scan took longer than %.0f s"
                     % (self.scan_timeout,))
