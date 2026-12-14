@@ -220,3 +220,123 @@ def test_start_print_soaks_with_ff_soak_not_a_long_dwell():
     start = start[:start.index("\n[", 1)]
     assert "FF_SOAK SECONDS={soak}" in start
     assert "soak * 1000" not in start
+
+
+# --- The streamed prime-tower scan -----------------------------------------
+#
+# The regression: a single-tool print whose Orca footer still names a tower
+# (wipe_tower_x/y) but whose moves print none sent both streaming fallbacks
+# to the end of the file, twice. On the printer that froze the reactor for
+# 7.5 s, past the 600 MHz mainboard's 7.16 s clock wrap, and the next command
+# shut the MCU down with "Timer too close".
+
+FOOTER = """; wipe_tower_x = 165
+; wipe_tower_y = 245
+; prime_tower_width = 28
+; prime_tower_brim_width = 5
+; wipe_tower_rotation_angle = 0
+"""
+
+TOWER = """;TYPE:Prime tower
+G1 X9.645 Y195.626
+G1 X37.645
+G1 Y222.646
+G1 X9.645
+G1 Y195.626
+; WIPE_TOWER_BRIM_START
+G1 X7.413 Y193.394
+G1 X39.877
+G1 Y224.878
+G1 X7.413
+G1 Y193.394
+; WIPE_TOWER_BRIM_END
+"""
+
+
+def _moves(count):
+    return "".join("G1 X%d.123 Y%d.456 E0.04321\n" % (i % 200, i % 180)
+                   for i in range(count))
+
+
+def _counting_pause():
+    calls = []
+    return calls, lambda: calls.append(1)
+
+
+def test_a_tower_named_only_in_the_footer_stops_at_the_second_layer(
+        tmp_path):
+    # Past the head buffer, so the stream runs; the decoy tower on layer 3
+    # proves the scan never got that far.
+    gcode = tmp_path / "single-tool.gcode"
+    gcode.write_text("T2\n;LAYER_CHANGE\n;HEIGHT:0.25\n" + _moves(20000)
+                     + ";LAYER_CHANGE\n" + _moves(20000)
+                     + ";LAYER_CHANGE\n" + TOWER + _moves(20000) + FOOTER,
+                     encoding="utf-8")
+    calls, pause = _counting_pause()
+
+    metadata = _load_module()._parse_metadata(str(gcode), pause)
+
+    assert metadata["prime_tower_x"] == 165.
+    assert "prime_tower_depth" not in metadata
+    assert metadata["prime_tower_brim"] == 5.
+    # Read layer 1 only (~20000 lines), yielding as it went.
+    assert 1 <= len(calls) <= 20
+
+
+def test_a_tower_past_the_head_buffer_is_still_found_and_the_scan_yields(
+        tmp_path):
+    gcode = tmp_path / "big-first-object.gcode"
+    gcode.write_text("T0\n;LAYER_CHANGE\n" + _moves(20000) + TOWER
+                     + ";LAYER_CHANGE\n" + _moves(100) + FOOTER,
+                     encoding="utf-8")
+    module = _load_module()
+    assert gcode.stat().st_size > module.HEAD_BYTES
+    calls, pause = _counting_pause()
+
+    metadata = module._parse_metadata(str(gcode), pause)
+
+    assert metadata["prime_tower_depth"] == pytest.approx(27.02)
+    assert metadata["prime_tower_width"] == pytest.approx(28.)
+    assert metadata["prime_tower_center_x"] == pytest.approx(23.645)
+    assert len(calls) >= 1
+
+
+def test_a_disabled_tower_is_never_streamed_for(tmp_path):
+    gcode = tmp_path / "no-tower.gcode"
+    gcode.write_text("T0\n;LAYER_CHANGE\n" + _moves(20000) + TOWER
+                     + FOOTER + "; enable_prime_tower = 0\n",
+                     encoding="utf-8")
+    calls, pause = _counting_pause()
+
+    metadata = _load_module()._parse_metadata(str(gcode), pause)
+
+    assert calls == []
+    assert "prime_tower_depth" not in metadata
+
+
+def test_a_file_without_layer_markers_is_scanned_only_up_to_the_cap(
+        tmp_path, monkeypatch):
+    module = _load_module()
+    monkeypatch.setattr(module, "SCAN_MAX_BYTES", 64 * 1024)
+    monkeypatch.setattr(module, "SCAN_YIELD_LINES", 100)
+    gcode = tmp_path / "no-markers.gcode"
+    gcode.write_text("T0\n" + _moves(20000) + TOWER + FOOTER,
+                     encoding="utf-8")
+    calls, pause = _counting_pause()
+
+    metadata = module._parse_metadata(str(gcode), pause)
+
+    assert "prime_tower_depth" not in metadata
+    # 64 KiB is ~2300 of these lines: stopped there, not at line 20000.
+    assert len(calls) < 30
+
+
+def test_print_start_reads_the_file_with_the_reactor_running():
+    from types import SimpleNamespace
+    pauses = []
+    reactor = SimpleNamespace(NOW=0., pause=lambda t: pauses.append(t))
+    obj = SimpleNamespace(reactor=reactor)
+    _load_module().FFPrint._yield(obj)
+    assert pauses == [0.]
+    src = MODULE.read_text(encoding="utf-8")
+    assert "_parse_metadata(path, self._yield)" in src

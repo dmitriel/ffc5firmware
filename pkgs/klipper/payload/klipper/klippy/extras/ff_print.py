@@ -66,16 +66,89 @@ SOAK_POLL = 1.0
 MAX_OBJECT_DEFINES = 500
 TAIL_BYTES = 256 * 1024
 
+# The streamed prime-tower scan (_scan_first_layer_tower). The tower's first
+# outline and brim are printed on the first layer, so the scan ends at the
+# second layer marker; the byte cap holds even for a file without markers.
+# The yield interval keeps every uninterrupted stretch of reading far below
+# the mainboard's 7.16 s clock wrap, even on the printer's MIPS CPU.
+LAYER_MARKERS = (b';LAYER_CHANGE', b';LAYER:')
+SCAN_MAX_BYTES = 8 * 1024 * 1024
+SCAN_YIELD_LINES = 2000
+
 # print_stats states that mean the job is over (as opposed to paused mid-print).
 FINISHED_STATES = ('complete', 'cancelled', 'error')
 
 
-def _parse_metadata(path):
+def _prime_tower_disabled(tail):
+    """True when Orca's config footer says the prime tower is off."""
+    match = re.search(r'^;\s*enable_prime_tower\s*=\s*(\S+)\s*$', tail, re.M)
+    return match is not None and match.group(1) in ('0', 'false')
+
+
+def _scan_first_layer_tower(path, pause=None):
+    """Stream the file's first layer for the prime tower's first core outline
+    (the last `;TYPE:Prime tower` block before the brim) and its first brim.
+
+    Returns (core_block, brim_block); either is None when not found.
+
+    BOUNDED, and it YIELDS. This runs inside the print-start G-code handler,
+    on the reactor. An unbounded scan read whole multi-megabyte files twice
+    when the footer names a tower that the moves never print (a single-tool
+    print): the host froze for 7.5 s, longer than the 600 MHz mainboard's
+    32-bit clock takes to wrap (7.16 s). Clock sync lost a wrap and the next
+    command shut the MCU down with "Timer too close". The scan now stops at
+    the second layer, or after SCAN_MAX_BYTES, and calls pause() every
+    SCAN_YIELD_LINES lines so clock sync keeps running while it reads."""
+    core = brim = None
+    candidate = None
+    brim_lines = None
+    layers = 0
+    read = 0
+    try:
+        with open(path, 'rb') as fh:
+            for count, raw_line in enumerate(fh, 1):
+                if pause is not None and count % SCAN_YIELD_LINES == 0:
+                    pause()
+                read += len(raw_line)
+                if read > SCAN_MAX_BYTES:
+                    break
+                if raw_line.startswith(LAYER_MARKERS):
+                    layers += 1
+                    if layers > 1:
+                        break
+                if brim_lines is not None:
+                    brim_lines.append(raw_line)
+                    if b'; WIPE_TOWER_BRIM_END' in raw_line:
+                        brim = b''.join(brim_lines)
+                        break
+                    continue
+                if b'; WIPE_TOWER_BRIM_START' in raw_line:
+                    if candidate is not None:
+                        core = b''.join(candidate)
+                    brim_lines = [raw_line]
+                    candidate = None
+                elif b';TYPE:Prime tower' in raw_line:
+                    candidate = [raw_line]
+                elif candidate is not None:
+                    candidate.append(raw_line)
+    except Exception:
+        logging.exception(
+            "ff_print: cannot scan the prime tower in '%s'", path)
+
+    def text(block):
+        return None if block is None else block.decode('utf-8', 'replace')
+    return text(core), text(brim)
+
+
+def _parse_metadata(path, pause=None):
     """Read what the file says about itself, from its own commands.
 
     Returns a dict with whatever could be derived; missing keys simply are
     not present.  Never raises -- a file we cannot read just yields {}, and
-    the macro then runs with no derived parameters."""
+    the macro then runs with no derived parameters.
+
+    pause, when given, is called now and then during a long read so the
+    caller can let the reactor run (see _scan_first_layer_tower)."""
     try:
         with open(path, 'rb') as fh:
             head = fh.read(HEAD_BYTES).decode('utf-8', 'replace')
@@ -162,44 +235,18 @@ def _parse_metadata(path):
     brim_end_marker = head.find('; WIPE_TOWER_BRIM_END', brim_marker)
     brim_block = (head[brim_marker:brim_end_marker]
                   if brim_marker >= 0 and brim_end_marker >= 0 else None)
-    if block is None and metadata.get('prime_tower_x') is not None:
-        # A large first object can push the first tower outline beyond the
-        # bounded head buffer. Stream until the first brim instead of loading
-        # the whole file; each new TYPE marker replaces the candidate block.
-        try:
-            candidate = None
-            with open(path, 'rb') as fh:
-                for raw_line in fh:
-                    line = raw_line.decode('utf-8', 'replace')
-                    if ';TYPE:Prime tower' in line:
-                        candidate = [line]
-                    elif candidate is not None:
-                        if '; WIPE_TOWER_BRIM_START' in line:
-                            block = ''.join(candidate)
-                            break
-                        candidate.append(line)
-        except Exception:
-            logging.exception(
-                "ff_print: cannot scan prime-tower outline in '%s'", path)
-    if brim_block is None and metadata.get('prime_tower_x') is not None:
-        # The automatic-brim sentinel is resolved only in the generated
-        # moves. If those moves lie beyond the bounded head buffer, collect
-        # the first brim block with a small streaming scan.
-        try:
-            candidate = None
-            with open(path, 'rb') as fh:
-                for raw_line in fh:
-                    line = raw_line.decode('utf-8', 'replace')
-                    if '; WIPE_TOWER_BRIM_START' in line:
-                        candidate = [line]
-                    elif candidate is not None:
-                        if '; WIPE_TOWER_BRIM_END' in line:
-                            brim_block = ''.join(candidate)
-                            break
-                        candidate.append(line)
-        except Exception:
-            logging.exception(
-                "ff_print: cannot scan prime-tower brim in '%s'", path)
+    need_core = block is None
+    need_brim = brim_block is None
+    if (need_core or need_brim) and metadata.get('prime_tower_x') is not None \
+            and not _prime_tower_disabled(tail):
+        # A large first object can push the first tower outline and brim
+        # beyond the bounded head buffer: stream for them instead. They are
+        # printed on the first layer, so the scan stops there.
+        streamed_core, streamed_brim = _scan_first_layer_tower(path, pause)
+        if need_core:
+            block = streamed_core
+        if need_brim:
+            brim_block = streamed_brim
     if block is not None:
         points = []
         current_x = current_y = None
@@ -425,6 +472,10 @@ class FFPrint:
                 'prime_tower_outer_max_y'),
         }
 
+    def _yield(self):
+        # Let the reactor run (clock sync, sensors) during a long file read.
+        self.reactor.pause(self.reactor.NOW)
+
     def _resolve(self, gcmd, cmd):
         """Path of the file this command is about, mirroring virtual_sdcard's
         own resolution (a plain join under sdcard_dirname)."""
@@ -446,7 +497,7 @@ class FFPrint:
         path = self._resolve(gcmd, cmd)
         self.filename = path
         self.origin = cmd
-        self.metadata = _parse_metadata(path) if path else {}
+        self.metadata = _parse_metadata(path, self._yield) if path else {}
         if self.metadata:
             logging.info("ff_print: %s -> %s", path, self.metadata)
         else:
